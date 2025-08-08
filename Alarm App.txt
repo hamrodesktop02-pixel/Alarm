@@ -1,0 +1,370 @@
+// MainActivity.kt
+package com.example.alarmapp
+
+import android.app.*
+import android.content.*
+import android.os.*
+import android.widget.*
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.radiobutton.MaterialRadioButton
+import com.google.android.material.radiogroup.MaterialRadioGroup
+import java.util.*
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var timePicker: TimePicker
+    private lateinit var setAlarmButton: MaterialButton
+    private lateinit var radioGroup: MaterialRadioGroup
+    private lateinit var youtubeRadio: MaterialRadioButton
+    private lateinit var streamRadio: MaterialRadioButton
+
+    private var selectedType: String = "YOUTUBE"
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(generateLayout())
+
+        // Request necessary permissions for foreground service
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerForActivityResult(ActivityResultContracts.RequestPermission()) {}.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        setAlarmButton.setOnClickListener {
+            val hour = timePicker.hour
+            val minute = timePicker.minute
+
+            val calendar = Calendar.getInstance().apply {
+                set(Calendar.HOUR_OF_DAY, hour)
+                set(Calendar.MINUTE, minute)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+                if (before(Calendar.getInstance())) {
+                    add(Calendar.DATE, 1)
+                }
+            }
+
+            val alarmType = if (youtubeRadio.isChecked) "YOUTUBE" else "RADIO"
+
+            scheduleAlarm(calendar.timeInMillis, alarmType)
+            Toast.makeText(this, "Alarm set for ${String.format("%02d:%02d", hour, minute)}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun scheduleAlarm(triggerAtMillis: Long, type: String) {
+        val intent = Intent(this, AlarmReceiver::class.java).apply {
+            putExtra("ALARM_TYPE", type)
+        }
+        val pendingIntent = PendingIntent.getBroadcast(
+            this,
+            0,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        alarmManager.setExactAndAllowWhileIdle(
+            AlarmManager.RTC_WAKEUP,
+            triggerAtMillis,
+            pendingIntent
+        )
+    }
+
+    // Dynamically create a simple Material Design UI
+    private fun generateLayout(): LinearLayout {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 48, 48, 48)
+        }
+
+        val title = TextView(this).apply {
+            text = "Alarm App"
+            textSize = 28f
+            setPadding(0, 0, 0, 32)
+        }
+        layout.addView(title)
+
+        timePicker = TimePicker(this).apply {
+            setIs24HourView(true)
+        }
+        layout.addView(timePicker)
+
+        radioGroup = MaterialRadioGroup(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        youtubeRadio = MaterialRadioButton(this).apply {
+            text = "YouTube"
+            isChecked = true
+        }
+        streamRadio = MaterialRadioButton(this).apply {
+            text = "Radio Stream"
+        }
+        radioGroup.addView(youtubeRadio)
+        radioGroup.addView(streamRadio)
+        layout.addView(radioGroup)
+
+        setAlarmButton = MaterialButton(this).apply {
+            text = "Set Alarm"
+        }
+        layout.addView(setAlarmButton)
+
+        return layout
+    }
+}
+
+// AlarmReceiver.kt
+package com.example.alarmapp
+
+import android.content.*
+import android.os.Build
+import androidx.core.content.ContextCompat
+
+// BroadcastReceiver to trigger the alarm even if app is closed or phone is locked
+class AlarmReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val alarmType = intent.getStringExtra("ALARM_TYPE") ?: "YOUTUBE"
+        val serviceIntent = Intent(context, AlarmService::class.java).apply {
+            putExtra("ALARM_TYPE", alarmType)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ContextCompat.startForegroundService(context, serviceIntent)
+        } else {
+            context.startService(serviceIntent)
+        }
+    }
+}
+
+// AlarmService.kt
+package com.example.alarmapp
+
+import android.app.*
+import android.content.*
+import android.media.*
+import android.os.*
+import android.webkit.*
+import android.widget.*
+import androidx.core.app.NotificationCompat
+
+class AlarmService : Service() {
+
+    private var mediaPlayer: MediaPlayer? = null
+    private var windowManager: WindowManager? = null
+    private var alarmView: AlarmOverlayView? = null
+
+    private val YOUTUBE_URL = "https://www.youtube.com/embed/dQw4w9WgXcQ?autoplay=1"
+    private val RADIO_URL = "https://icecast.radiofrance.fr/fip-hifi.aac" // Sample radio stream
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val alarmType = intent?.getStringExtra("ALARM_TYPE") ?: "YOUTUBE"
+        showAlarmOverlay(alarmType)
+        startForeground(
+            1,
+            NotificationCompat.Builder(this, "alarm_channel")
+                .setContentTitle("Alarm is ringing")
+                .setContentText("Tap to open the app and stop the alarm.")
+                .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setContentIntent(
+                    PendingIntent.getActivity(
+                        this, 0,
+                        Intent(this, MainActivity::class.java),
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                )
+                .build()
+        )
+        return START_STICKY
+    }
+
+    private fun showAlarmOverlay(type: String) {
+        // Overlay view to show alarm UI and stop button
+        alarmView = AlarmOverlayView(this, type,
+            onStop = {
+                stopAlarm()
+            }
+        )
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            else
+                WindowManager.LayoutParams.TYPE_PHONE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        windowManager?.addView(alarmView, params)
+        alarmView?.start(type)
+    }
+
+    private fun stopAlarm() {
+        alarmView?.stop()
+        if (alarmView != null) {
+            windowManager?.removeView(alarmView)
+            alarmView = null
+        }
+        stopForeground(true)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        stopAlarm()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                "alarm_channel",
+                "Alarm Notifications",
+                NotificationManager.IMPORTANCE_HIGH
+            )
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(channel)
+        }
+    }
+}
+
+// AlarmOverlayView.kt
+package com.example.alarmapp
+
+import android.content.Context
+import android.graphics.Color
+import android.media.MediaPlayer
+import android.net.Uri
+import android.os.Build
+import android.view.Gravity
+import android.view.View
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.widget.*
+import androidx.core.content.ContextCompat
+
+// Custom overlay view to show alarm UI and play YouTube or radio
+class AlarmOverlayView(
+    context: Context,
+    private val type: String,
+    private val onStop: () -> Unit
+) : FrameLayout(context) {
+
+    private var mediaPlayer: MediaPlayer? = null
+    private var webView: WebView? = null
+
+    init {
+        setBackgroundColor(Color.parseColor("#CC000000"))
+        val layout = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(64, 64, 64, 64)
+        }
+
+        val title = TextView(context).apply {
+            text = "Alarm Ringing!"
+            textSize = 26f
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, 0, 32)
+            gravity = Gravity.CENTER
+        }
+        layout.addView(title)
+
+        if (type == "YOUTUBE") {
+            webView = WebView(context).apply {
+                settings.javaScriptEnabled = true
+                settings.pluginState = WebSettings.PluginState.ON
+                settings.mediaPlaybackRequiresUserGesture = false
+                webChromeClient = WebChromeClient()
+                loadUrl("https://www.youtube.com/embed/dQw4w9WgXcQ?autoplay=1")
+                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 800)
+            }
+            layout.addView(webView)
+        } else {
+            val radioLabel = TextView(context).apply {
+                text = "Playing Radio Stream"
+                textSize = 20f
+                setTextColor(Color.WHITE)
+                setPadding(0, 0, 0, 16)
+                gravity = Gravity.CENTER
+            }
+            layout.addView(radioLabel)
+
+            mediaPlayer = MediaPlayer().apply {
+                setDataSource("https://icecast.radiofrance.fr/fip-hifi.aac")
+                setAudioStreamType(android.media.AudioManager.STREAM_MUSIC)
+                isLooping = true
+                setOnPreparedListener { start() }
+                prepareAsync()
+            }
+        }
+
+        val stopButton = Button(context).apply {
+            text = "Stop Alarm"
+            setBackgroundColor(ContextCompat.getColor(context, android.R.color.holo_red_dark))
+            setTextColor(Color.WHITE)
+            setPadding(0, 32, 0, 0)
+            setOnClickListener {
+                onStop()
+            }
+        }
+        layout.addView(stopButton)
+
+        addView(layout)
+    }
+
+    fun start(type: String) {
+        // Already handled in init
+    }
+
+    fun stop() {
+        mediaPlayer?.stop()
+        mediaPlayer?.release()
+        mediaPlayer = null
+        webView?.loadUrl("about:blank")
+    }
+}
+
+// AndroidManifest.xml
+/*
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.alarmapp">
+
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="Alarm App"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.MaterialComponents.DayNight.DarkActionBar">
+        <activity android:name=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service
+            android:name=".AlarmService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+        <receiver android:name=".AlarmReceiver" />
+    </application>
+</manifest>
+*/
